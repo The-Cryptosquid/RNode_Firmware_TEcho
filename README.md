@@ -64,7 +64,37 @@ pip install rns            # provides rnodeconf
 rnodeconf --autoinstall    # choose the LilyGO T-Echo
 ```
 
-Then build and flash this firmware. You need
+### From a release (no building)
+
+Download `rnode_firmware_techo_<version>.zip` from the
+[releases](../../releases) page, plug in the T-Echo, and flash it with
+`adafruit-nrfutil` (`pip install adafruit-nrfutil`). Replace `/dev/ttyACM0` with
+your T-Echo's port (`COM3` or similar on Windows, `/dev/cu.usbmodem...` on macOS):
+
+```sh
+adafruit-nrfutil dfu serial --package rnode_firmware_techo_<version>.zip -p /dev/ttyACM0 -b 115200 -t 1200
+```
+
+Wait about 15 seconds for it to restart, then register the new firmware with
+the RNode. Without this step the RNode reports the firmware as corrupt:
+
+```sh
+rnodeconf /dev/ttyACM0 -L                          # shows "The actual firmware hash is: ..."
+rnodeconf /dev/ttyACM0 --firmware-hash <that hash>
+```
+
+Wait another 15 seconds, then set the display: backlight off and no screen
+timeout. If rnodeconf says "RNode did not respond", wait a few seconds and run
+it again:
+
+```sh
+rnodeconf /dev/ttyACM0 -D 0
+rnodeconf /dev/ttyACM0 -t 0
+```
+
+### Building it yourself
+
+You need
 [arduino-cli](https://arduino.github.io/arduino-cli/) with the Adafruit nRF52
 core and the libraries from the Makefile's `prep-nrf` target, plus
 `adafruit-nrfutil` and `rnodeconf`:
