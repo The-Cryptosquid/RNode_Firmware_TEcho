@@ -120,7 +120,12 @@
   GxEPD2_BW<GxEPD2_154_D67, GxEPD2_154_D67::HEIGHT> display(GxEPD2_154_D67(pin_disp_cs, pin_disp_dc, pin_disp_reset, pin_disp_busy));
   uint32_t last_epd_refresh = 0;
   uint32_t last_epd_full_refresh = 0;
-  #define REFRESH_PERIOD 300000
+  // Partial refreshes (about twice a second) are fast and don't flash, but
+  // give greyer blacks that fade over time. A full refresh restores full
+  // contrast and clears ghosting, at the cost of a ~2.6 s black/white flash.
+  #define REFRESH_PERIOD 60000
+  bool epd_force_full = false;      // Do a full refresh on the next frame
+  bool epd_was_init_done = false;   // Detects the switch from boot logo to main screen
 #else
   Adafruit_SSD1306 display(DISP_W, DISP_H, &Wire, DISP_RST);
 #endif
@@ -160,6 +165,36 @@ int p_ad_y = 0;
 int p_as_x = 0;
 int p_as_y = 0;
 
+#if BOARD_MODEL == BOARD_TECHO
+  // The T-Echo has a 200x200 e-paper display. The two 64x64 RNode areas are
+  // drawn at these on-screen sizes in pixels. Sizes that aren't a multiple
+  // of 64 are nearest-neighbour scaled, so some lines come out 1px wider.
+  // The same layout is used in portrait and landscape, since it's square.
+  #define EPD_SIZE 200
+  #define DISP_AREA_SIZE 96  // Top panel (RNode info: airtime, channel load)
+  #define STAT_AREA_SIZE 96  // Bottom panel: battery, signal, waterfall
+
+  // Read the built-in L76K GPS and show it on screen: fix status,
+  // satellites, accuracy, altitude and time in a full-width strip of
+  // double-size text at the top, and the UTM position on a full-width row
+  // below it. The top panel then sits beside the bottom panel. Set to 0 to
+  // disable and save the GPS module's power draw.
+  #define TECHO_GPS 1
+  #if TECHO_GPS
+    #define GPS_TOP_W (EPD_SIZE-4)   // GPS text strip
+    #define GPS_TOP_H 64
+    #define GPS_UTM_W (EPD_SIZE-4)   // UTM position row
+    #define GPS_UTM_H 32
+    #if STAT_AREA_SIZE > (EPD_SIZE-GPS_TOP_H-GPS_UTM_H-8) || DISP_AREA_SIZE > STAT_AREA_SIZE || STAT_AREA_SIZE+2+DISP_AREA_SIZE > EPD_SIZE
+      #error "With TECHO_GPS, STAT_AREA_SIZE must be at most 96, and DISP_AREA_SIZE no larger than STAT_AREA_SIZE or the width left beside it; or set TECHO_GPS to 0"
+    #endif
+    int p_gt_x = 0; // GPS text strip
+    int p_gt_y = 0;
+    int p_gu_x = 0; // UTM position row
+    int p_gu_y = 0;
+  #endif
+#endif
+
 GFXcanvas1 stat_area(64, 64);
 GFXcanvas1 disp_area(64, 64);
 
@@ -198,17 +233,21 @@ void update_area_positions() {
       p_as_y = p_ad_y;
     }
   #elif BOARD_MODEL == BOARD_TECHO
-    if (disp_mode == DISP_MODE_PORTRAIT) {
-      p_ad_x = 61;
-      p_ad_y = 36;
-      p_as_x = 64;
-      p_as_y = 64+36;
-    } else if (disp_mode == DISP_MODE_LANDSCAPE) {
-      p_ad_x = 0;
-      p_ad_y = 0;
-      p_as_x = 64;
-      p_as_y = 0;
-    }
+    // Same layout in portrait and landscape; the rotation is set separately
+    #if TECHO_GPS
+      // Row 1: GPS text strip
+      p_gt_x = (EPD_SIZE-GPS_TOP_W)/2;       p_gt_y = 2;
+      // Row 2: UTM position
+      p_gu_x = (EPD_SIZE-GPS_UTM_W)/2;       p_gu_y = p_gt_y+GPS_TOP_H+2;
+      // Row 3: status area, with the display area to its right, vertically centred
+      p_as_x = (EPD_SIZE-STAT_AREA_SIZE-2-DISP_AREA_SIZE)/2;  p_as_y = p_gu_y+GPS_UTM_H+2;
+      p_ad_x = p_as_x+STAT_AREA_SIZE+2;      p_ad_y = p_as_y+(STAT_AREA_SIZE-DISP_AREA_SIZE)/2;
+    #else
+      // Display area above the status area, centred
+      int total_h = DISP_AREA_SIZE+2+STAT_AREA_SIZE;
+      p_ad_x = (EPD_SIZE-DISP_AREA_SIZE)/2;  p_ad_y = (EPD_SIZE-total_h)/2;
+      p_as_x = (EPD_SIZE-STAT_AREA_SIZE)/2;  p_as_y = p_ad_y+DISP_AREA_SIZE+2;
+    #endif
   #else
     if (disp_mode == DISP_MODE_PORTRAIT) {
       p_ad_x = 0 * DISPLAY_SCALE;
@@ -315,6 +354,10 @@ bool display_init() {
       display.init(0, true, 10, false, displaySPI, SPISettings(4000000, MSBFIRST, SPI_MODE0));
       display.setPartialWindow(0, 0, DISP_W, DISP_H);
       display.epd2.setBusyCallback(busyCallback);
+      // Cleaning cycle: full refreshes to black, then white, so a long-held
+      // image from before the restart doesn't leave a ghost
+      display.clearScreen(0x00);
+      display.clearScreen(0xFF);
       #if HAS_BACKLIGHT
         pinMode(pin_backlight, OUTPUT);
         analogWrite(pin_backlight, 0);
@@ -539,6 +582,32 @@ void drawBitmap(int16_t startX, int16_t startY, const uint8_t* bitmap, int16_t b
     }
   #endif
 }
+
+#if BOARD_MODEL == BOARD_TECHO
+// Draws a bitmap stretched to destWidth x destHeight pixels (nearest
+// neighbour), independent of DISPLAY_SCALE. Each source pixel covers the
+// destination pixels from floor(i*dest/src) up to floor((i+1)*dest/src).
+void drawBitmapSized(int16_t startX, int16_t startY, const uint8_t* bitmap, int16_t bitmapWidth, int16_t bitmapHeight, uint16_t foregroundColour, uint16_t backgroundColour, int16_t destWidth, int16_t destHeight) {
+  if (destWidth == bitmapWidth && destHeight == bitmapHeight) {
+    display.drawBitmap(startX, startY, bitmap, bitmapWidth, bitmapHeight, foregroundColour, backgroundColour);
+    return;
+  }
+  int16_t byteWidth = (bitmapWidth + 7) / 8;
+  for (int16_t row = 0; row < bitmapHeight; row++) {
+    int16_t y0 = (int32_t)row * destHeight / bitmapHeight;
+    int16_t y1 = (int32_t)(row + 1) * destHeight / bitmapHeight;
+    for (int16_t col = 0; col < bitmapWidth; col++) {
+      int16_t x0 = (int32_t)col * destWidth / bitmapWidth;
+      int16_t x1 = (int32_t)(col + 1) * destWidth / bitmapWidth;
+      bool set = bitmap[row * byteWidth + (col / 8)] & (1 << (7 - (col % 8)));
+      display.fillRect(startX + x0, startY + y0, x1 - x0, y1 - y0, set ? foregroundColour : backgroundColour);
+    }
+  }
+}
+  #define DRAW_STAT_BITMAP(x, y, bmp, w, h, fg, bg) drawBitmapSized(x, y, bmp, w, h, fg, bg, STAT_AREA_SIZE, STAT_AREA_SIZE)
+#else
+  #define DRAW_STAT_BITMAP(x, y, bmp, w, h, fg, bg) drawBitmap(x, y, bmp, w, h, fg, bg)
+#endif
 
 extern uint8_t wifi_mode;
 extern bool wifi_is_connected();
@@ -790,21 +859,28 @@ void update_stat_area() {
   if (eeprom_ok && !firmware_update_mode && !console_active) {
 
     draw_stat_area();
+    #if BOARD_MODEL == BOARD_TECHO
+      // Same layout in both orientations, no separator line
+      DRAW_STAT_BITMAP(p_as_x, p_as_y, stat_area.getBuffer(), stat_area.width(), stat_area.height(), SSD1306_WHITE, SSD1306_BLACK);
+    #else
     if (disp_mode == DISP_MODE_PORTRAIT) {
       drawBitmap(p_as_x, p_as_y, stat_area.getBuffer(), stat_area.width(), stat_area.height(), SSD1306_WHITE, SSD1306_BLACK);
     } else if (disp_mode == DISP_MODE_LANDSCAPE) {
       drawBitmap(p_as_x+2, p_as_y, stat_area.getBuffer(), stat_area.width(), stat_area.height(), SSD1306_WHITE, SSD1306_BLACK);
       if (device_init_done && !disp_ext_fb) drawLine(p_as_x, 0, p_as_x, 64, SSD1306_WHITE);
     }
+    #endif
 
   } else {
     if (firmware_update_mode) {
-      drawBitmap(p_as_x, p_as_y, bm_updating, stat_area.width(), stat_area.height(), SSD1306_BLACK, SSD1306_WHITE);
+      DRAW_STAT_BITMAP(p_as_x, p_as_y, bm_updating, stat_area.width(), stat_area.height(), SSD1306_BLACK, SSD1306_WHITE);
     } else if (console_active && device_init_done) {
-      drawBitmap(p_as_x, p_as_y, bm_console, stat_area.width(), stat_area.height(), SSD1306_BLACK, SSD1306_WHITE);
+      DRAW_STAT_BITMAP(p_as_x, p_as_y, bm_console, stat_area.width(), stat_area.height(), SSD1306_BLACK, SSD1306_WHITE);
+      #if BOARD_MODEL != BOARD_TECHO
       if (disp_mode == DISP_MODE_LANDSCAPE) {
         drawLine(p_as_x, 0, p_as_x, 64, SSD1306_WHITE);
       }
+      #endif
     }
   }
 }
@@ -993,12 +1069,17 @@ void draw_disp_area() {
 void update_disp_area() {
   draw_disp_area();
 
-  drawBitmap(p_ad_x, p_ad_y, disp_area.getBuffer(), disp_area.width(), disp_area.height(), SSD1306_WHITE, SSD1306_BLACK);
-  if (disp_mode == DISP_MODE_LANDSCAPE) {
-    if (device_init_done && !firmware_update_mode && !disp_ext_fb) {
-      drawLine(0, 0, 0, 63, SSD1306_WHITE);
+  #if BOARD_MODEL == BOARD_TECHO
+    // Same layout in both orientations, no separator line
+    drawBitmapSized(p_ad_x, p_ad_y, disp_area.getBuffer(), disp_area.width(), disp_area.height(), SSD1306_WHITE, SSD1306_BLACK, DISP_AREA_SIZE, DISP_AREA_SIZE);
+  #else
+    drawBitmap(p_ad_x, p_ad_y, disp_area.getBuffer(), disp_area.width(), disp_area.height(), SSD1306_WHITE, SSD1306_BLACK);
+    if (disp_mode == DISP_MODE_LANDSCAPE) {
+      if (device_init_done && !firmware_update_mode && !disp_ext_fb) {
+        drawLine(0, 0, 0, 63, SSD1306_WHITE);
+      }
     }
-  }
+  #endif
 }
 
 void display_recondition() {
@@ -1017,6 +1098,297 @@ void display_recondition() {
     }
   #endif
 }
+
+#if BOARD_MODEL == BOARD_TECHO && HAS_BACKLIGHT
+  // Light the backlight while the capacitive touch button is held, then
+  // return to the configured display intensity when it is released.
+  // With TECHO_GPS, holding it for TOUCH_GPS_HOLD_MS also toggles the GPS
+  // on or off; the backlight goes dark at that moment to confirm it.
+  #define TOUCH_BL_INTENSITY 16    // Backlight level while touched (0-255), low for night use
+  #define TOUCH_ACTIVE_LEVEL LOW   // Pin level when touched; set to HIGH if inverted
+  #define TOUCH_GPS_HOLD_MS 3000   // Hold time that toggles the GPS
+  #if TECHO_GPS
+    void gps_set_enabled(bool enabled);
+    extern bool gps_enabled;
+  #endif
+  bool touch_bl_active = false;
+  uint32_t touch_started = 0;
+  bool touch_long_handled = false;
+  void touch_backlight_update() {
+    bool touched = digitalRead(pin_btn_touch) == TOUCH_ACTIVE_LEVEL;
+    if (touched && !touch_bl_active) {
+      analogWrite(pin_backlight, TOUCH_BL_INTENSITY);
+      touch_bl_active = true;
+      touch_started = millis();
+      touch_long_handled = false;
+    } else if (touched && !touch_long_handled && millis() - touch_started >= TOUCH_GPS_HOLD_MS) {
+      touch_long_handled = true;
+      #if TECHO_GPS
+        gps_set_enabled(!gps_enabled);
+        analogWrite(pin_backlight, 0);
+      #endif
+    } else if (!touched && touch_bl_active) {
+      analogWrite(pin_backlight, display_contrast);
+      touch_bl_active = false;
+    }
+  }
+#endif
+
+#if BOARD_MODEL == BOARD_TECHO && TECHO_GPS
+  #include <TinyGPS++.h>
+  #include "TimeZone.h" // Local time zone from position
+  #define GPS_STALE_MS 5000
+  const int pin_gps_rx    = _PINNUM(1, 9); // Data from GPS to MCU
+  const int pin_gps_tx    = _PINNUM(1, 8); // Data from MCU to GPS
+  const int pin_gps_wake  = _PINNUM(1, 2); // High forces the L76K awake
+  const int pin_gps_reset = _PINNUM(1, 5); // Low resets the L76K
+
+  TinyGPSPlus gps;
+  GFXcanvas1 gps_top_area(GPS_TOP_W, GPS_TOP_H);         // Fix, altitude, satellites, HDOP, time, date
+  #define GPS_TOP_COL_L 2              // Left edge of the strip's text
+  #define GPS_TOP_COL_R (GPS_TOP_W-2)  // Right edge of the strip's text
+  GFXcanvas1 gps_utm_area(GPS_UTM_W, GPS_UTM_H);         // UTM position
+  #define GPS_UTM_COL_L 16             // Left edge of zone and labels
+  #define GPS_UTM_COL_R (GPS_UTM_W-16) // Right edge of easting/northing
+  bool gps_configured = false;
+  bool gps_enabled = true;          // Toggled by a long hold on the touch button
+  uint32_t gps_last_rx = 0;         // Last time any byte arrived from the GPS
+  #define GPS_ASLEEP_MS 3000        // No data for this long while off = asleep
+
+  // The on/off setting is kept in its own one-byte file on the internal
+  // filesystem, separate from the RNode's "eeprom" configuration file, so
+  // it can't affect the device's config or checksum. If the file is
+  // missing (first boot, or after an EEPROM wipe formats the filesystem),
+  // the GPS defaults to on.
+  #define GPS_STATE_FILE "techo_gps"
+
+  bool gps_load_enabled() {
+    File f(InternalFS);
+    if (!f.open(GPS_STATE_FILE, FILE_O_READ)) return true;
+    uint8_t value = 1;
+    int n = f.read(&value, 1);
+    f.close();
+    return n != 1 || value != 0;
+  }
+
+  void gps_save_enabled(bool enabled) {
+    File f(InternalFS);
+    if (!f.open(GPS_STATE_FILE, FILE_O_WRITE)) return;
+    uint8_t value = enabled ? 1 : 0;
+    f.seek(0); // FILE_O_WRITE opens at the end of the file
+    f.write(&value, 1);
+    f.close();
+  }
+
+  // Call after eeprom_begin(), which mounts the internal filesystem
+  void gps_init() {
+    gps_enabled = gps_load_enabled();
+    pinMode(pin_gps_reset, OUTPUT); digitalWrite(pin_gps_reset, HIGH);
+    pinMode(pin_gps_wake, OUTPUT);  digitalWrite(pin_gps_wake, gps_enabled ? HIGH : LOW);
+    Serial1.setPins(pin_gps_rx, pin_gps_tx);
+    Serial1.begin(9600);
+  }
+
+  // The L76K shares its power supply with the display and radio, so it is
+  // put to sleep rather than switched off: driving the wake pin low lets it
+  // enter standby, driving it high wakes it (as Meshtastic does on the T-Echo).
+  // The new state is saved, so it survives restarts.
+  void gps_set_enabled(bool enabled) {
+    gps_enabled = enabled;
+    digitalWrite(pin_gps_wake, enabled ? HIGH : LOW);
+    if (enabled) gps_configured = false; // Resend the sentence config once data flows
+    gps_save_enabled(enabled);
+  }
+
+  void gps_update() {
+    while (Serial1.available()) {
+      char c = Serial1.read();
+      gps_last_rx = millis();
+      if (!gps_enabled) continue; // Discard anything sent while switched off
+      gps.encode(c);
+      if (!gps_configured) {
+        // The module is up: limit its output to GGA and RMC sentences
+        Serial1.write("$PCAS03,1,0,0,0,1,0,0,0,0,0,,,0,0*02\r\n");
+        gps_configured = true;
+      }
+    }
+  }
+
+  // Converts WGS84 latitude/longitude to UTM. Returns false outside the UTM
+  // latitude range (80S to 84N), where UPS would be needed instead.
+  bool latlon_to_utm(double lat, double lon, int *zone, char *band, double *easting, double *northing) {
+    if (lat < -80.0 || lat >= 84.0) return false;
+    if (lon >= 180.0) lon -= 360.0;
+    int z = (int)floor((lon + 180.0) / 6.0) + 1;
+    // Norway and Svalbard zone exceptions
+    if (lat >= 56.0 && lat < 64.0 && lon >= 3.0 && lon < 12.0) z = 32;
+    if (lat >= 72.0) {
+      if      (lon >= 0.0  && lon <  9.0) z = 31;
+      else if (lon >= 9.0  && lon < 21.0) z = 33;
+      else if (lon >= 21.0 && lon < 33.0) z = 35;
+      else if (lon >= 33.0 && lon < 42.0) z = 37;
+    }
+    int bi = (int)floor((lat + 80.0) / 8.0);
+    if (bi > 19) bi = 19;
+    *band = "CDEFGHJKLMNPQRSTUVWX"[bi];
+    *zone = z;
+
+    const double a = 6378137.0, f = 1.0/298.257223563, k0 = 0.9996;
+    const double e2 = f*(2.0-f), ep2 = e2/(1.0-e2);
+    const double d2r = 0.017453292519943295;
+    double phi = lat*d2r;
+    double dlam = (lon - ((z-1)*6.0 - 180.0 + 3.0))*d2r;
+    double sp = sin(phi), cp = cos(phi), tp = tan(phi);
+    double N = a/sqrt(1.0 - e2*sp*sp);
+    double T = tp*tp, C = ep2*cp*cp, A = cp*dlam;
+    double e4 = e2*e2, e6 = e4*e2;
+    double M = a*((1.0 - e2/4.0 - 3.0*e4/64.0 - 5.0*e6/256.0)*phi
+                - (3.0*e2/8.0 + 3.0*e4/32.0 + 45.0*e6/1024.0)*sin(2.0*phi)
+                + (15.0*e4/256.0 + 45.0*e6/1024.0)*sin(4.0*phi)
+                - (35.0*e6/3072.0)*sin(6.0*phi));
+    double A2 = A*A, A3 = A2*A, A4 = A3*A, A5 = A4*A, A6 = A5*A;
+    *easting = k0*N*(A + (1.0-T+C)*A3/6.0 + (5.0-18.0*T+T*T+72.0*C-58.0*ep2)*A5/120.0) + 500000.0;
+    *northing = k0*(M + N*tp*(A2/2.0 + (5.0-T+9.0*C+4.0*C*C)*A4/24.0 + (61.0-58.0*T+T*T+600.0*C-330.0*ep2)*A6/720.0));
+    if (lat < 0.0) *northing += 10000000.0;
+    return true;
+  }
+
+  void gps_canvas_prep(GFXcanvas1 &c) {
+    c.fillScreen(SSD1306_BLACK);
+    c.setFont(SMALL_FONT); c.setTextWrap(false); c.setTextColor(SSD1306_WHITE); c.setTextSize(1);
+  }
+
+  // Prints text so that its right edge lands on right_x
+  void gps_print_right(GFXcanvas1 &c, const char *s, int16_t right_x, int16_t y) {
+    int16_t bx, by; uint16_t bw, bh;
+    c.getTextBounds(s, 0, y, &bx, &by, &bw, &bh);
+    c.setCursor(right_x - bx - bw, y);
+    c.print(s);
+  }
+
+  // Prints l at the left of the strip and r at the right. If they would
+  // collide, r_short is printed instead (when given).
+  #define GPS_TOP_LINE1 15  // Baselines of the strip's three lines
+  #define GPS_TOP_LINE2 36
+  #define GPS_TOP_LINE3 57
+  void gps_print_lr(GFXcanvas1 &c, const char *l, const char *r, const char *r_short, int16_t y) {
+    c.setCursor(GPS_TOP_COL_L, y); c.print(l);
+    if (!r) return;
+    int16_t bx, by; uint16_t lw, rw, bh;
+    c.getTextBounds(l, 0, y, &bx, &by, &lw, &bh);
+    c.getTextBounds(r, 0, y, &bx, &by, &rw, &bh);
+    if (r_short && lw + rw + 8 > GPS_TOP_COL_R - GPS_TOP_COL_L) r = r_short;
+    gps_print_right(c, r, GPS_TOP_COL_R, y);
+  }
+
+  // True if l and r fit on one line of the strip with a gap between them
+  bool gps_line_fits(GFXcanvas1 &c, const char *l, const char *r) {
+    int16_t bx, by; uint16_t lw, rw = 0, bh;
+    c.getTextBounds(l, 0, 0, &bx, &by, &lw, &bh);
+    if (r) c.getTextBounds(r, 0, 0, &bx, &by, &rw, &bh);
+    return lw + (r ? rw + 8 : 0) <= GPS_TOP_COL_R - GPS_TOP_COL_L;
+  }
+
+  // The clock's time zone comes from the last known position (see TimeZone.h)
+  int gps_tz_zone = -1;
+  double gps_tz_lat = 1000, gps_tz_lon = 1000;
+  int gps_tz_for(double lat, double lon) {
+    if (lat != gps_tz_lat || lon != gps_tz_lon) {
+      gps_tz_zone = tz_lookup(lat, lon);
+      gps_tz_lat = lat; gps_tz_lon = lon;
+    }
+    return gps_tz_zone;
+  }
+
+  void draw_gps_areas() {
+    bool have_fix = gps.location.isValid() && gps.location.age() < GPS_STALE_MS;
+    char buf[24];
+
+    // Text strip, double size, three lines with a left and right part each:
+    //   fix status | altitude,  HDOP | satellites,  local time | date
+    static const char *months[] = {"JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"};
+    char right[16], right_short[16];
+    gps_canvas_prep(gps_top_area);
+    gps_top_area.setTextSize(2);
+    if (!gps_enabled) {
+      // Show whether the module has actually gone quiet since being switched off
+      gps_print_lr(gps_top_area, "GPS OFF", "HOLD: ON", NULL, GPS_TOP_LINE1);
+      gps_print_lr(gps_top_area, millis() - gps_last_rx >= GPS_ASLEEP_MS ? "ASLEEP" : "NOT ASLEEP", NULL, NULL, GPS_TOP_LINE2);
+    } else {
+      const char *status = have_fix ? "GPS FIX" : gps.charsProcessed() > 0 ? "SEARCHING" : "NO GPS";
+      if (have_fix && gps.altitude.isValid()) {
+        snprintf(right, sizeof(right), "ALT %.0fM", gps.altitude.meters());
+        snprintf(right_short, sizeof(right_short), "%.0fM", gps.altitude.meters());
+        gps_print_lr(gps_top_area, status, right, right_short, GPS_TOP_LINE1);
+      } else {
+        gps_print_lr(gps_top_area, status, "ALT --", NULL, GPS_TOP_LINE1);
+      }
+      if (have_fix && gps.hdop.isValid()) snprintf(buf, sizeof(buf), "HDOP %.1f", gps.hdop.hdop()); else snprintf(buf, sizeof(buf), "HDOP --");
+      if (gps.satellites.isValid() && gps.satellites.age() < GPS_STALE_MS) snprintf(right, sizeof(right), "%lu SAT", (unsigned long)gps.satellites.value()); else snprintf(right, sizeof(right), "-- SAT");
+      gps_print_lr(gps_top_area, buf, right, NULL, GPS_TOP_LINE2);
+    }
+    // Local time, labelled with its offset from UTC (UTC+1, or +5:45 for zones off
+    // the whole hour). The zone is found from the last known position; until there
+    // is one, plain UTC is shown. If the line is too long, "UTC" is dropped from
+    // the label, and then the date.
+    bool have_time = gps.time.isValid() && gps.time.age() < GPS_STALE_MS;
+    bool have_date = gps.date.isValid() && gps.date.year() > 2000 && gps.date.month() >= 1 && gps.date.month() <= 12;
+    char label[12], label_short[12], left_short[24];
+    if (have_time && have_date) {
+      int y = gps.date.year(), mo = gps.date.month(), d = gps.date.day(), h = gps.time.hour(), mi = gps.time.minute();
+      long off = 0;
+      if (gps.location.isValid()) {
+        double lat = gps.location.lat(), lon = gps.location.lng();
+        off = tz_local_time(gps_tz_for(lat, lon), lon, gps.date.year(), gps.date.month(), gps.date.day(), gps.time.hour(), gps.time.minute(), &y, &mo, &d, &h, &mi);
+      }
+      tz_format_offset(off, label, sizeof(label));
+      tz_format_offset(off, label_short, sizeof(label_short), false);
+      snprintf(buf, sizeof(buf), "%02d:%02d %s", h, mi, label);
+      snprintf(left_short, sizeof(left_short), "%02d:%02d %s", h, mi, label_short);
+      snprintf(right, sizeof(right), "%d %s", d, months[mo-1]);
+    } else {
+      snprintf(buf, sizeof(buf), "--:--");
+      snprintf(left_short, sizeof(left_short), "--:--");
+      snprintf(right, sizeof(right), "-- ---");
+    }
+    if (gps_line_fits(gps_top_area, buf, right))             gps_print_lr(gps_top_area, buf, right, NULL, GPS_TOP_LINE3);
+    else if (gps_line_fits(gps_top_area, left_short, right)) gps_print_lr(gps_top_area, left_short, right, NULL, GPS_TOP_LINE3);
+    else                                                     gps_print_lr(gps_top_area, left_short, NULL, NULL, GPS_TOP_LINE3);
+
+    // UTM row, double-size text: zone and easting, then northing.
+    // The last known position stays up, marked OLD, if the fix is lost.
+    gps_canvas_prep(gps_utm_area);
+    gps_utm_area.setTextSize(2);
+    if (gps.location.isValid()) {
+      int zone; char band; double easting, northing;
+      if (latlon_to_utm(gps.location.lat(), gps.location.lng(), &zone, &band, &easting, &northing)) {
+        snprintf(buf, sizeof(buf), "%d%c", zone, band);
+        gps_utm_area.setCursor(GPS_UTM_COL_L, 13); gps_utm_area.print(buf);
+        snprintf(buf, sizeof(buf), "%06ld E", lround(easting));
+        gps_print_right(gps_utm_area, buf, GPS_UTM_COL_R, 13);
+        snprintf(buf, sizeof(buf), "%07ld N", lround(northing));
+        gps_print_right(gps_utm_area, buf, GPS_UTM_COL_R, 29);
+        if (!have_fix) { gps_utm_area.setCursor(GPS_UTM_COL_L, 29); gps_utm_area.print("OLD"); }
+      } else {
+        // Polar regions aren't covered by UTM; fall back to latitude/longitude
+        gps_utm_area.setCursor(GPS_UTM_COL_L, 13); gps_utm_area.print("OUTSIDE UTM");
+        gps_utm_area.setTextSize(1);
+        gps_utm_area.setCursor(GPS_UTM_COL_L, 27);
+        gps_utm_area.printf("%.5f %.5f", gps.location.lat(), gps.location.lng());
+      }
+    } else {
+      gps_utm_area.setCursor(GPS_UTM_COL_L, 13); gps_utm_area.print("UTM");
+      gps_utm_area.setCursor(GPS_UTM_COL_L, 29); gps_utm_area.print("NO POSITION");
+    }
+  }
+
+  void update_gps_areas() {
+    if (!eeprom_ok || !device_init_done || firmware_update_mode || console_active) return;
+    draw_gps_areas();
+    drawBitmapSized(p_gt_x, p_gt_y, gps_top_area.getBuffer(), GPS_TOP_W, GPS_TOP_H, SSD1306_WHITE, SSD1306_BLACK, GPS_TOP_W, GPS_TOP_H);
+    drawBitmapSized(p_gu_x, p_gu_y, gps_utm_area.getBuffer(), GPS_UTM_W, GPS_UTM_H, SSD1306_WHITE, SSD1306_BLACK, GPS_UTM_W, GPS_UTM_H);
+  }
+#endif
 
 bool epd_blanked = false;
 #if BOARD_MODEL == BOARD_TECHO
@@ -1109,11 +1481,16 @@ void update_display(bool blank = false) {
 
         update_stat_area();
         update_disp_area();
+        #if BOARD_MODEL == BOARD_TECHO && TECHO_GPS
+          update_gps_areas();
+        #endif
       }
       
       #if BOARD_MODEL == BOARD_TECHO
         if (current-last_epd_refresh >= epd_update_interval) {
-          if (current-last_epd_full_refresh >= REFRESH_PERIOD) { display.display(false); last_epd_full_refresh = millis(); }
+          // Full refresh once the boot logo gives way to the main screen, then every REFRESH_PERIOD
+          if (device_init_done && !epd_was_init_done) { epd_force_full = true; epd_was_init_done = true; }
+          if (epd_force_full || current-last_epd_full_refresh >= REFRESH_PERIOD) { display.display(false); last_epd_full_refresh = millis(); epd_force_full = false; }
           else { display.display(true); }
           last_epd_refresh = millis();
           epd_blanked = false;

@@ -91,6 +91,10 @@ void setup() {
     #endif
 
     if (!eeprom_begin()) { Serial.write("EEPROM initialisation failed.\r\n"); }
+
+    #if BOARD_MODEL == BOARD_TECHO && TECHO_GPS
+      gps_init(); // After eeprom_begin(), which mounts the filesystem holding the GPS on/off setting
+    #endif
   #endif
 
   // Seed the PRNG for CSMA R-value selection
@@ -1741,6 +1745,14 @@ void loop() {
 
   #if HAS_INPUT
     input_read();
+  #endif
+
+  #if BOARD_MODEL == BOARD_TECHO && HAS_BACKLIGHT
+    touch_backlight_update();
+  #endif
+
+  #if BOARD_MODEL == BOARD_TECHO && TECHO_GPS
+    gps_update();
   #endif
 
   if (memory_low) {
