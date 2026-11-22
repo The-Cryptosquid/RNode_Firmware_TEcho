@@ -1,3 +1,7 @@
+<p align="center">
+  <img src=".github/social-preview.png" alt="RNode for T-Echo" width="100%">
+</p>
+
 # RNode Firmware for the LilyGO T-Echo (unofficial)
 
 A modified version of [RNode Firmware](https://github.com/markqvist/RNode_Firmware)
