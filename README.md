@@ -105,7 +105,7 @@ core and the libraries from the Makefile's `prep-nrf` target, plus
 
 ```sh
 make prep-nrf                    # once: board package and libraries
-arduino-cli lib install TinyGPSPlus
+arduino-cli lib install TinyGPSPlus Crypto
 tools/techo-flash.sh             # build, flash, register the firmware hash
 ```
 

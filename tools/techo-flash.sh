@@ -105,7 +105,7 @@ info "Firmware source: $(git log -1 --format='%h %cd %s' --date=short 2>/dev/nul
 # --- Build -------------------------------------------------------------------
 
 # Libraries this firmware needs on top of the stock build (no-op if installed)
-arduino-cli lib install TinyGPSPlus >/dev/null 2>&1 || warn "Couldn't install the TinyGPSPlus library; the build may fail"
+arduino-cli lib install TinyGPSPlus Crypto >/dev/null 2>&1 || warn "Couldn't install the TinyGPSPlus and Crypto libraries; the build may fail"
 
 info "Building T-Echo firmware (this takes a minute)"
 BUILD_LOG="$(mktemp)"
